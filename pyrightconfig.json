@@ -1,11 +1,11 @@
 {
   "include": [
-    "app",
-    "scripts",
+    "experiments",
     "src",
     "tests"
   ],
   "extraPaths": [
-    "src"
+    "src",
+    "experiments"
   ]
 }

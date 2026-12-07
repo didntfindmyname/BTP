@@ -1,14 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "btp"
-version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+name = "cascade-qos"
+version = "0.2.0"
+description = "3-Tier Cascade Architecture for QoS-Aware Cloud Service Selection"
 requires-python = ">=3.13"
 dependencies = [
     "anthropic>=0.30",
+    "google-genai>=3.7.0",
+    "laya==0.5.10",
     "matplotlib>=3.6",
     "numba>=0.58",
     "numpy>=1.23",
+    "openai>=3.64.0",
     "pandas>=1.5",
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -16,7 +22,15 @@ dependencies = [
     "requests>=2.28",
     "scikit-learn>=1.6.1",
     "scipy>=1.9",
-    "streamlit>=1.32",
+    "seaborn>=0.13.2",
+    "sentence-transformers>=3.0",
     "tabulate>=0.9.0",
     "tqdm>=4.65",
 ]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

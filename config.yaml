@@ -1,70 +1,199 @@
-# Agentic Cloud Service Selection - experiment configuration.
-#
-# Copy this file if you want to keep multiple configurations (e.g.
-# config.smoketest.yaml, config.full.yaml) and pass --config path/to/file.yaml
-# to any script in scripts/.
+# 3-Tier Cascade QoS Service Selection configuration.
+# Pass --config path/to/file.yaml to any script in experiments/.
+
+cascade:
+  tier1_backend: gemini_decision   # gemini_decision | laya
+  embedder_model: all-MiniLM-L6-v2
+  similarity_threshold: 0.85       # Tier 0 SemanticIndex cosine threshold
+  confidence_threshold: 0.70       # Tier 1 escalation gate tau_esc (escalates to Tier 2 below this)
+  write_back_confidence_threshold: 0.80  # Tier 1 write-back gate tau_write (writes to Tier 0 at/above this)
+  confidence_agg: mean             # min | mean across the 10 Tier 1 sub-queries
+  write_back_tier1: true           # cache accepted Tier 1 decisions into Tier 0
+  gemini_decision_model: gemini-decision-1
+  gemini_decision_api_version: v1beta
+  gemini_decision_api_key_env: GEMINI_API_KEY
+  gemini_decision_mode: choice     # choice | score
+  gemini_decision_score_levels: 5
+  laya_model_id: convaiinnovations/laya
+  qos_archetypes:
+    high_throughput_streaming:
+      description: "Real-time video/audio streaming or live feeds prioritizing sustained throughput and low latency over rare silent retries."
+      weights: {response_time: 0.20, availability: 0.05, throughput: 0.32, successability: 0.05, reliability: 0.05, compliance: 0.03, best_practices: 0.03, latency: 0.22, documentation: 0.05}
+    mission_critical_financial:
+      description: "Banking, payments, or payroll backends where availability and fault-free reliability are non-negotiable over speed."
+      weights: {response_time: 0.08, availability: 0.27, throughput: 0.05, successability: 0.08, reliability: 0.30, compliance: 0.10, best_practices: 0.05, latency: 0.02, documentation: 0.05}
+    batch_compute:
+      description: "Unattended overnight batch analytics or bulk catalog indexing needing high throughput and completion successability."
+      weights: {response_time: 0.05, availability: 0.08, throughput: 0.34, successability: 0.26, reliability: 0.10, compliance: 0.03, best_practices: 0.03, latency: 0.06, documentation: 0.05}
+    low_cost_prototype:
+      description: "Early-stage hobby, student, or hackathon prototypes needing clear documentation and easy best-practices integration."
+      weights: {response_time: 0.06, availability: 0.08, throughput: 0.06, successability: 0.06, reliability: 0.08, compliance: 0.10, best_practices: 0.28, latency: 0.04, documentation: 0.24}
+    iot_reliable_edge:
+      description: "High-frequency IoT sensor telemetry requiring fast per-call response time and high request successability."
+      weights: {response_time: 0.30, availability: 0.08, throughput: 0.05, successability: 0.28, reliability: 0.10, compliance: 0.03, best_practices: 0.03, latency: 0.08, documentation: 0.05}
+    compliance_enterprise:
+      description: "Audit-regulated enterprise backends prioritizing industry standards compliance and engineering best practices."
+      weights: {response_time: 0.05, availability: 0.10, throughput: 0.03, successability: 0.05, reliability: 0.12, compliance: 0.32, best_practices: 0.24, latency: 0.02, documentation: 0.07}
+    balanced_general:
+      description: "General-purpose or hybrid workloads balancing reliability, speed, throughput, and conformance."
+      weights: {response_time: 0.15, availability: 0.15, throughput: 0.15, successability: 0.13, reliability: 0.15, compliance: 0.08, best_practices: 0.07, latency: 0.08, documentation: 0.04}
 
 llm:
-  # provider: anthropic | openai | ollama | mock
-  #
-  # - anthropic: needs ANTHROPIC_API_KEY in your environment (or set
-  #   api_key below, NOT recommended for anything you might commit/share).
-  #   Model default below is the current budget/low-latency Claude tier --
-  #   see agent/llm_backends.py's module docstring for the "if this 404s"
-  #   note.
-  # - openai: needs OPENAI_API_KEY in your environment.
-  # - ollama: no API key, but you must have Ollama installed and running
-  #   locally (https://ollama.com) with the model pulled, e.g.:
-  #       ollama pull llama3.1:8b
-  # - mock: no network call at all, returns `fixed_response` verbatim
-  #   every time. Only useful for a wiring/dry-run smoke test, NOT for
-  #   producing any reportable result -- the validation layer will treat
-  #   a constant response as one specific decision repeated everywhere.
-  provider: ollama
-  model: qwen2.5:1.5b
+  # Active provider: nvidia_nim | gemini | groq | openai | anthropic | ollama | mock
+  provider: gemini
+  model: gemini-2.5-flash
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  api_key_env: GEMINI_API_KEY
   temperature: 0.0
   max_tokens: 1000
-  # api_key: null   # prefer environment variables over putting a key here
+  timeout_s: 120.0
+
+  # --- Provider Presets (uncomment to switch) ---
+  # provider: gemini
+  # model: gemini-4-hydrogen
+  # base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  # api_key_env: GEMINI_API_KEY
+  #
+  # provider: groq
+  # model: openai/gpt-oss-120b
+  # base_url: https://api.groq.com/openai/v1
+  # api_key_env: GROQ_API_KEY
+  #
+  # provider: ollama
+  # model: qwen2.5:1.5b
+  # base_url: http://localhost:11434
+  # api_key_env: ""
+
+rate_limit:
+  tier1_min_interval_s: 0.35       # safe under 200 RPM
+  tier2_min_interval_s: 1.0        # Gemini API tier 2 pacing
+  max_retries: 5
+  backoff_base_s: 2.0
+  backoff_max_s: 60.0
 
 paths:
   data_dir: data
   memory_path: memory_store/agent_memory.jsonl
   wsdream_memory_path: memory_store/agent_memory_wsdream.jsonl
-  results_dir: results/tables
+  cloud_iaas_memory_path: memory_store/agent_memory_cloud_iaas.jsonl
+  runs_dir: results/runs
+  tables_dir: results/tables
   figures_dir: results/figures
-
-protocol:
-  # Full paper protocol (§4.3): n_pools=30, pool_size=20. This is ~130
-  # profiles x pools x 2-agent-conditions LLM calls for the stable
-  # experiment alone -- reduce n_pools for a cheap smoke test first.
-  stable:
-    n_pools: 30
-    pool_size: 20
-    base_seed: 1000
-  drift:
-    n_trials: 10
-    pool_size: 20
-    n_rounds: 20
-    degrade_start_round: 8
-    static_reevaluation_period: 5
-    degradation_profile: sudden   # sudden | gradual | sudden_then_recover
-    degradation_magnitude: 0.75
-    base_seed: 5000
-  wsdream:
-    # Supplementary validation (paper §5.4) on WS-DREAM Dataset #1's
-    # real, independently-sourced response_time/throughput data -- a
-    # check that the agent's behavior isn't an artifact of QWS's
-    # specific 9-attribute schema. Only 2 of the 6 task profiles
-    # (streaming, iot_telemetry_ingestion) have a natural analogue in
-    # this reduced 2-attribute schema -- see
-    # tasks/wsdream_profiles.py. Requires WS-DREAM Dataset #1 to have
-    # been downloaded (scripts/01_download_data.py, don't pass
-    # --skip-wsdream).
-    n_pools: 30
-    pool_size: 20
-    min_observations: 30   # min valid user-observations per service to trust its mean (see data/wsdream_loader.py)
-    base_seed: 9000
 
 agent:
   k_memory: 3
   tool_menu: [weighted_sum, topsis, skyline_then_topsis]
+
+eval:
+  n_pools: 30
+  pool_size: 20
+  n_passes: 2                      # pass 0 = cold, pass 1 = warm
+  seed: 1000
+  silent_mistake_regret_threshold: 0.05
+  include_paraphrased_warm: true
+  paraphrases_per_task: 2
+  bootstrap_resamples: 1000
+  bootstrap_seed: 42
+
+drift:
+  n_trials: 10
+  pool_size: 20
+  drift_rounds: 20
+  degrade_start_round: 8
+  static_reevaluation_period: 1    # equal K=1 cadence across baselines & cascade
+  degradation_profile: sudden      # sudden | gradual | sudden_then_recover
+  degradation_profiles: [sudden, gradual, sudden_then_recover]
+  degradation_magnitude: 0.75
+  seed: 5000
+
+sweep:
+  n_pools: 3
+  pool_size: 25
+  seed: 1000
+  thresholds: [0.0, 0.60, 0.65, 0.68, 0.70, 0.72, 0.75, 0.78, 0.80, 0.85, 0.90, 0.95, 1.0]
+  random_router_trials: 200
+  random_router_seed: 42
+  n_profiles: 6
+  n_held_out: 4
+
+stability:
+  stability_repeats: 5
+  n_tasks: 6
+  pool_size: 25
+  seed: 1000
+  stability_temperatures: [0.0, 0.7]
+
+scalability:
+  pool_sizes: [25, 100, 500, 2507]
+  n_repeats: 3
+  seed: 2000
+
+missingness:
+  fractions: [0.0, 0.10, 0.25]
+  imputation_strategy: column_mean
+  n_pools: 5
+  pool_size: 20
+  seed: 3000
+
+online_stream:
+  n_requests: 60
+  rolling_window: 10
+  seed: 4000
+
+threshold_grid:
+  similarity_thresholds: [0.75, 0.80, 0.85, 0.90, 0.95]
+  confidence_thresholds: [0.50, 0.60, 0.70, 0.80, 0.90]
+  n_pools: 3
+  pool_size: 20
+  seed: 6000
+
+pricing:
+  default_input_per_1m_usd: 0.40
+  default_output_per_1m_usd: 0.40
+  tier1_per_1k_calls_usd: 0.05
+  models:
+    "nvidia/nemotron-3.5-bolt-e4b": {input_per_1m_usd: 0.10, output_per_1m_usd: 0.10}
+    "nvidia/nemotron-3-ultra-550b-a55b": {input_per_1m_usd: 0.40, output_per_1m_usd: 0.40}
+    "openai/gpt-oss-120b": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "gemini-4-hydrogen": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "gemini-2.5-flash": {input_per_1m_usd: 0.15, output_per_1m_usd: 0.60}
+    "qwen2.5:1.5b": {input_per_1m_usd: 0.0, output_per_1m_usd: 0.0}
+
+figures:
+  show_titles: false
+  dpi: 300
+  formats: [png]
+
+wsdream:
+  n_pools: 30
+  pool_size: 20
+  min_observations: 30             # min valid user observations per service
+  seed: 9000
+
+cloud_iaas:
+  n_pools: 30
+  pool_size: 200
+  seed: 7000
+  cloud_iaas_memory_path: memory_store/agent_memory_cloud_iaas.jsonl
+  cloud_iaas_archetypes:
+    compute_heavy:
+      description: "CPU-bound compilation, scientific simulation, or API workers needing high vCPU count and predictable on-demand pricing."
+      weights: {vcpu: 0.45, memory_gb: 0.15, gpu_count: 0.02, network_gbps: 0.08, storage_gb: 0.05, on_demand_usd_hr: 0.20, spot_usd_hr: 0.05}
+    memory_optimized:
+      description: "In-memory databases, Redis caches, or large graph analytics requiring high RAM capacity with steady uptime."
+      weights: {vcpu: 0.15, memory_gb: 0.48, gpu_count: 0.02, network_gbps: 0.07, storage_gb: 0.06, on_demand_usd_hr: 0.17, spot_usd_hr: 0.05}
+    gpu_accelerated:
+      description: "Deep learning training, LLM inference, or CUDA rendering workloads prioritizing GPU count and memory."
+      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.48, network_gbps: 0.08, storage_gb: 0.04, on_demand_usd_hr: 0.05, spot_usd_hr: 0.05}
+    low_cost_batch:
+      description: "Fault-tolerant, preemptible batch jobs or CI runners optimizing for the lowest spot and on-demand hourly cost."
+      weights: {vcpu: 0.16, memory_gb: 0.08, gpu_count: 0.02, network_gbps: 0.04, storage_gb: 0.05, on_demand_usd_hr: 0.25, spot_usd_hr: 0.40}
+    high_network_io:
+      description: "Distributed proxies, ingress gateways, or real-time stream routers demanding high network bandwidth."
+      weights: {vcpu: 0.20, memory_gb: 0.12, gpu_count: 0.02, network_gbps: 0.46, storage_gb: 0.05, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
+    storage_intensive:
+      description: "Search indexing, time-series ingestion, or local scratch analytics needing large fast local NVMe storage."
+      weights: {vcpu: 0.12, memory_gb: 0.18, gpu_count: 0.02, network_gbps: 0.10, storage_gb: 0.43, on_demand_usd_hr: 0.10, spot_usd_hr: 0.05}
+    balanced_general:
+      description: "General-purpose or hybrid cloud workloads balancing compute, memory, network, storage, and hourly pricing."
+      weights: {vcpu: 0.20, memory_gb: 0.20, gpu_count: 0.05, network_gbps: 0.15, storage_gb: 0.10, on_demand_usd_hr: 0.15, spot_usd_hr: 0.15}
