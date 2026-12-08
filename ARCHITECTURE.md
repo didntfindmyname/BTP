@@ -1,59 +1,78 @@
-# Architecture Overview
+# Architecture
 
-This project implements an **Agentic Cloud Service Selection** framework, comparing classical Multi-Criteria Decision Making (MCDM) algorithms against Large Language Models (LLMs) used as autonomous ranking agents.
+`cascade-qos` is built around one core separation: learned models infer *user intent weights* ($w \in \Delta^{d-1}$), while deterministic MCDM operators score and rank the *live candidate pool* ($S_t$). Keeping candidate scoring out of LLM prompts makes rankings reproducible, bounded in latency, and immune to service-ID staleness when provider QoS or pricing changes.
 
-## Core Modules
+## Request Flow
 
 ```mermaid
-flowchart TD
-    subgraph DataPipeline [Data Pipeline]
-        D1["QWS / WS-DREAM Data"] --> D2["Normalize 0.0 - 1.0"]
-        D2 --> D3["CandidatePool<br>(DataFrame + Schema)"]
-    end
-
-    subgraph AgenticLoop [Agentic Reasoning Loop OODA]
-        D3 --> P["Perception Layer<br>(Converts to Text)"]
-        P --> R["Reasoning Layer<br>(ReasoningStrategy)"]
-        R <--> M["Memory / Cache<br>(SQLite & JSONL)"]
-        R --> LLM((LLM Backend))
-        LLM --> R
-        R --> C["Controller<br>(Dispatch Strategy)"]
-    end
-
-    subgraph MCDM [MCDM Evaluators]
-        C -->|Strategy| S1("Weighted Sum")
-        C -->|Strategy| S2("TOPSIS")
-        C -->|Strategy| S3("Skyline + TOPSIS")
-    end
-
-    S1 --> OUT["Final Ranked Services"]
-    S2 --> OUT
-    S3 --> OUT
-    
-    style LLM fill:#ff9900,stroke:#333,stroke-width:2px,color:#000000
+flowchart LR
+    Q["Query q + Live Pool S_t"] --> E["all-MiniLM-L6-v2 Embedder"]
+    E --> T0{"Tier 0: SemanticIndex\ncos >= 0.85"}
+    T0 -- "Hit: cached w_k" --> MCDM["Deterministic MCDM\nBenefitNormalize(S_t) + score_pool"]
+    T0 -- "Miss" --> T1["Tier 1: GeminiDecisionModel\nChoice mode over 7 archetypes"]
+    T1 --> G1{"c_1 >= tau_esc (0.60)?"}
+    G1 -- "Yes" --> G2{"c_1 >= tau_write (0.70)?"}
+    G2 -- "Yes" --> WB["Admit (e, w_1) to Tier 0"]
+    G2 -- "No" --> MCDM
+    WB --> MCDM
+    G1 -- "No (escalate)" --> T2["Tier 2: ConvexBlender\nArchetype convex mix"]
+    T2 --> VAL["6-Check Schema Validator\nJSON, strategy, keys, simplex, max w_j <= theta(d)"]
+    VAL -- "Valid / Fallback to w_1" --> MCDM
+    MCDM --> OUT["Selected Service s*"]
 ```
 
-The architecture is heavily modularized to ensure LLM integrations are strictly decoupled from evaluation logic. 
+## Module Boundaries
 
-### 1. Data Pipeline
-- **`scripts/01_download_data.py` & `scripts/02_prepare_data.py`**: Fetches and prepares the QWS and WS-DREAM datasets. Data is normalized to a `[0, 1]` scale where `1.0` always represents the highest utility (e.g., lower latency = higher score).
-- **`src/agentic_selection/data/preprocessing.py`**: Handles normalizations and introduces the unified `CandidatePool` dataclass, which strictly couples candidate DataFrames with their attribute schemas to prevent signature bloat across the pipeline.
-- **`src/agentic_selection/evaluation/storage.py`**: Defines abstractions for incrementally appending results to local CSV files to support long-running, interruptible experiments.
+- **`src/cascade_qos/types.py`**: Core immutable/structured contracts (`CandidatePool`, `CascadeDecision`, `PoolPerception`, `System1Model`) and canonical attribute lists (`CLOUD_IAAS_ATTRIBUTE_COLUMNS`, `WSDREAM_ATTRIBUTE_COLUMNS`).
+- **`src/cascade_qos/config.py`**: Typed dataclasses (`AppConfig`, `CascadeConfig`, `LLMConfig`, `RateLimitConfig`, `EvalConfig`, `DriftConfig`) loaded from `config.yaml`.
+- **`src/cascade_qos/data/`**: Dataset ingestion (`cloud_iaas.py`, `wsdream.py`, `qws.py`), benefit-oriented normalization (`preprocessing.py`), and task definitions (`tasks.py`). Every loader verifies `is_synthetic_data=False`.
+- **`src/cascade_qos/tiers/`**:
+  - `tier0_index.py`: SQLite-backed `SemanticIndex` (`SentenceTransformerEmbedder`) and `ExactHashIndex` baseline.
+  - `tier1_gemini_decision.py` / `tier1_local_embed.py` / `tier1_laya.py`: Tier 1 intent classifiers and `tier1_cache.py` response cache.
+  - `tier2_llm.py`: `AgentController` and `DirectWeightReasoner` with multi-provider OpenAI-compatible/Anthropic/Gemini/Ollama backends.
+  - `validation.py`: Deterministic 6-check validator enforcing valid JSON, allowed MCDM strategy, known attribute keys, non-negative weights, simplex normalization, and concentration cap `theta(d)`.
+  - `cascade.py`: `CascadeController` orchestrating Tier 0, Tier 1, Tier 2, validation, and MCDM dispatch.
+  - `rate_limit.py`: Thread-safe `RateLimiter` and exponential backoff for API calls.
+- **`src/cascade_qos/mcdm/`**: `weighted_sum.py`, `topsis.py`, Numba-accelerated `skyline.py`, and `dispatch.py` (`score_pool`).
+- **`src/cascade_qos/eval/`**: Selection regret, NDCG@k, weight MAE/cosine similarity, ECE, Brier score, bootstrap CIs (`metrics.py`), evaluation protocols (`protocols.py`), and drift simulation (`drift.py`).
+- **`src/cascade_qos/analysis/`**: Publication figures (`figures.py`, `stage_figures.py`) and CSV/LaTeX table generators (`tables.py`).
 
-### 2. The Agent Framework (`src/agentic_selection/agent/`)
-The agent simulates an OODA (Observe, Orient, Decide, Act) loop across several decoupled files:
-- **`llm_backends.py`**: Handles API communication. Currently supports Anthropic, OpenAI, and zero-cost local execution via `OllamaBackend`. Features robust exponential backoff retries to prevent connection drops during long evaluations. Tracks `prompt_tokens` and `completion_tokens`.
-- **`perception.py`**: The "Observe" phase. Converts Pandas DataFrames into semantic markdown tables that the LLM can easily parse.
-- **`reasoning.py`**: The "Orient" phase. Constructs the prompt and extracts structured JSON containing the LLM's inferred attribute weights, strategy, and justification. Uses a pluggable `ReasoningStrategy` interface (e.g., `DirectWeightReasoner` and `ClassificationReasoner`) to easily swap how the LLM arrives at its weights.
-- **`memory.py`**: The "Remember" phase. Stores historical decisions and justifications, allowing the agent to perform few-shot adaptation if drift is detected.
-- **`controller.py`**: The orchestrator. Coordinates perception, reasoning, and memory. Utilizes an `SQLiteCache` to entirely bypass redundant LLM API calls, and dispatches the final ranking to the underlying MCDM functions based on the LLM's strategy choice.
+## Architecture Decision Records
 
-### 3. Evaluation Protocols (`src/agentic_selection/evaluation/`)
-- **`protocol.py`**: Defines `run_stable_protocol` (static context) and `run_drift_protocol` (dynamic context where optimal weights shift abruptly).
-- **`runner.py`**: Provides the `ExperimentRunner` which leverages thread-pooling to evaluate multiple pools concurrently, radically accelerating experiment times.
-- **`metrics.py`**: Calculates Regret, Top-1 Accuracy, and Adaptation Lag.
+### ADR-001: Cache Intent Weights Instead of Service Identifiers
 
-### 4. Orchestration & Reporting
-- **`run_tiny_test.bat`** / **`run.bat`**: Central execution scripts that drive the entire pipeline end-to-end, safely appending data and cleanly archiving past results.
-- **`scripts/06_generate_report.py`**: Compiles CSV outputs into `report_tables.md`.
-- **`scripts/10_generate_presentation_figures.py`**: Generates publication-ready `matplotlib` charts, applying strict aesthetic guidelines (`plot_style.py`), including the diverging `coolwarm` heatmaps for task-level regret.
+- **Status:** Accepted
+- **Context:** Standard semantic caches (such as GPTCache) store final model outputs. In cloud service selection, caching a `service_id` returns stale or degraded instances whenever provider latency, throughput, or spot pricing shifts between slices.
+- **Decision:** Store `(embedding, w_k)` pairs in Tier 0 (`SemanticIndex`) and re-evaluate `w_k` against the live pool `S_t` on every cache hit.
+- **Alternatives Considered:** Caching `service_id` directly (rejected: incurs unbounded regret under QoS drift) or periodic cache invalidation (rejected: adds adaptation lag and cold misses).
+- **Consequences:** Tier 0 hits run in ~12 ms locally while remaining invariant to pool drift (`r(w_hat, S_t) <= 2 * eps` when `||w_hat - w*||_1 <= eps`).
+
+### ADR-002: Decouple Serving Escalation from Cache Write-Back with Isotonic Calibration and CRC
+
+- **Status:** Accepted
+- **Context:** In Stage 3, writing every accepted Tier 1 prediction into Tier 0 caused 2.15% overall warm cache poisoning (5.19% on Hard tasks across all pools, 6.46% on held-out Hard warm hits) because borderline Tier 1 predictions near the escalation boundary propagated errors to future paraphrased hits.
+- **Decision:** Separate `tau_esc` (`0.60`, whether to serve Tier 1 without calling Tier 2) from `tau_write` (`0.70`, whether to admit the Tier 1 vector into Tier 0), calibrated via isotonic regression and bounded by Conformal Risk Control (`tau_write^CRC = 0.595` at `alpha = 0.01`).
+- **Alternatives Considered:** Single shared threshold (rejected: forces a choice between excessive Tier 2 cost or cache poisoning) or removing Tier 0 write-back entirely (rejected: loses warm-stream amortization).
+- **Consequences:** Borderline queries (`0.60 <= c_1 < 0.70`) are served fast without Tier 2 latency while being blocked from polluting Tier 0, reducing held-out warm cache poisoning to `0.00%`.
+
+### ADR-003: Constrain Tier 2 to Archetype Convex Blending and Disable Tier 2 Write-Back
+
+- **Status:** Accepted
+- **Context:** Unconstrained LLM weight regression over 7 attributes can over-concentrate on a single attribute or emit malformed schemas, and bespoke Hard-task weight blends do not generalize well across distinct compound tasks in Tier 0.
+- **Decision:** Prompt Tier 2 as a `ConvexBlender` over the 7 domain archetypes, validate outputs through the 6-check deterministic gate in `validation.py` (falling back to Tier 1 weights `w_1` on violation), and set `allow_tier2_write_back = false` in Stage 4.
+- **Alternatives Considered:** Direct LLM candidate ranking (rejected: mixes semantic parsing with arithmetic and fails context-window scaling) or caching Tier 2 blends (rejected: risks cross-task Hard poisoning).
+- **Consequences:** Observed fallback rate is `0.00%` (`0 / 1,920` queries across all LLM-backed configurations in `results/runs/stage4_summary.json`).
+
+### ADR-004: Execute MCDM Ranking Deterministically Outside the LLM
+
+- **Status:** Accepted
+- **Context:** Candidate pools contain 200 instances with 7 continuous QoS attributes per query. Passing raw tables into an LLM increases token cost, latency, and ranking non-determinism.
+- **Decision:** Normalize cost attributes (`on_demand_usd_hr`, `spot_usd_hr`, `response_time`) into benefit-oriented `[0, 1]` vectors per pool and execute `weighted_sum`, `topsis`, or `skyline_then_topsis` in Python/Numba.
+- **Alternatives Considered:** End-to-end LLM listwise reranking (rejected: high cost and latency, non-deterministic under pool updates).
+- **Consequences:** Scoring 200 candidates adds sub-millisecond overhead and supports exact `0.0%` disagreement checks across repeated prompts.
+
+## Operational Notes
+
+- **Synthetic Data Guard:** `build_paper_artifacts()` and all data loaders raise `RuntimeError` if any row has `is_synthetic_data=True`.
+- **SQLite Thread Safety:** `SemanticIndex` uses a SQLite backend with thread-safe connection handling (`tier0_index.py`) and `CascadeController` guards Tier 2 calls with `_tier2_lock`.
+- **Graphify Maintenance:** Running `graphify update .` re-extracts AST `import` nodes without a `source_file` (e.g., `numpy`, `pandas`, `typing`). Prune nodes lacking `source_file` from `graphify-out/graph.json` when refreshing `GRAPH_REPORT.md` and `graph.html` so community hubs reflect project modules.
